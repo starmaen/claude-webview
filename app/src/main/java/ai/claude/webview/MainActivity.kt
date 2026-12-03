@@ -2,7 +2,6 @@ package ai.claude.webview
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Color
@@ -10,7 +9,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Message
+import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
@@ -25,17 +27,19 @@ import android.widget.FrameLayout
  * غلاف Android لموقع claude.ai.
  *
  * إصلاحات هذا الإصدار:
- *  - دعم النوافذ المنبثقة (window.open) التي يستخدمها تدفق تسجيل الدخول،
- *    مع نقل نتيجة المصادقة إلى النافذة الرئيسية حتى تُفتح صفحة الشات.
- *  - إعادة تحميل الصفحة الرئيسية بعد إغلاق نافذة المصادقة لتقرأ جلسة الكوكيز.
- *  - User-Agent حقيقي (Chrome Mobile) بدون أي بصمة WebView.
- *  - فتح mailto/tel/intent في التطبيقات المناسبة بدل تجاهلها.
- *  - دعم رفع الملفات (مرفقات الشات) عبر منتقي ملفات النظام.
+ *  - نافذة تسجيل الدخول لم تعد داخل AlertDialog: النافذة المنبثقة تُعرض داخل
+ *    شجرة عرض النشاط نفسها (طبقة FrameLayout)، لأن AlertDialog يمنع WebView من
+ *    استلام التركيز فلا تظهر لوحة المفاتيح ويصبح حقل الإيميل غير قابل للكتابة.
+ *  - طلب التركيز وإظهار الـ IME صريحاً بعد إضافة النافذة.
+ *  - نقل نتيجة المصادقة إلى النافذة الرئيسية فقط عندما تكون الصفحة صفحة
+ *    تطبيق حقيقية (وليست login/oauth/signin) حتى لا تُغلق نافذة الدخول نفسها.
+ *  - User-Agent حقيقي (Chrome Mobile) بدون بصمة WebView.
+ *  - دعم رفع الملفات، وفتح mailto/tel/intent في التطبيقات المناسبة.
  */
 class MainActivity : Activity() {
 
     private lateinit var webView: WebView
-    private var popupDialog: AlertDialog? = null
+    private var popupHost: FrameLayout? = null
     private var popupView: WebView? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
@@ -48,12 +52,27 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // يضمن أن أي حقل إدخال في WebView يدفع المحتوى بدل تغطيته
+        window.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED
+        )
+
         webView = WebView(this)
         webView.setBackgroundColor(Color.WHITE)
         configure(webView)
         webView.webViewClient = mainClient()
         webView.webChromeClient = chromeClient()
         webView.setDownloadListener { url, _, _, _, _ -> openExternally(Uri.parse(url)) }
+
+        // التركيز شرط أساسي لعمل لوحة المفاتيح
+        webView.isFocusable = true
+        webView.isFocusableInTouchMode = true
+        webView.requestFocus()
+        webView.setOnTouchListener { v, event ->
+            if (!v.hasFocus()) v.requestFocus()
+            false
+        }
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
@@ -85,6 +104,8 @@ class MainActivity : Activity() {
             allowContentAccess = true
             userAgentString = mobileUa
         }
+        w.isFocusable = true
+        w.isFocusableInTouchMode = true
     }
 
     // -------------------------------------------------- النافذة الرئيسية
@@ -122,6 +143,7 @@ class MainActivity : Activity() {
         ): Boolean {
             val child = WebView(this@MainActivity)
             configure(child)
+            child.setBackgroundColor(Color.WHITE)
             CookieManager.getInstance().setAcceptThirdPartyCookies(child, true)
             child.webViewClient = popupClient()
             child.webChromeClient = object : WebChromeClient() {
@@ -129,25 +151,19 @@ class MainActivity : Activity() {
                     dismissPopup()
                     webView.reload()
                 }
+
+                override fun onPermissionRequest(request: PermissionRequest) {
+                    request.grant(request.resources)
+                }
+
+                override fun onShowFileChooser(
+                    wv: WebView?,
+                    callback: ValueCallback<Array<Uri>>,
+                    params: FileChooserParams
+                ): Boolean = startFileChooser(callback, params)
             }
 
-            val container = FrameLayout(this@MainActivity)
-            container.addView(
-                child,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-            )
-
-            val dialog = AlertDialog.Builder(this@MainActivity).setView(container).create()
-            dialog.setOnDismissListener {
-                popupDialog = null
-                popupView = null
-            }
-            popupDialog = dialog
-            popupView = child
-            dialog.show()
+            showPopup(child)
 
             (resultMsg.obj as WebView.WebViewTransport).webView = child
             resultMsg.sendToTarget()
@@ -159,19 +175,48 @@ class MainActivity : Activity() {
         }
 
         override fun onShowFileChooser(
-            webView: WebView,
+            webView: WebView?,
             callback: ValueCallback<Array<Uri>>,
             params: FileChooserParams
-        ): Boolean {
-            filePathCallback?.onReceiveValue(null)
-            filePathCallback = callback
-            return try {
-                startActivityForResult(params.createIntent(), REQ_FILE)
-                true
-            } catch (e: ActivityNotFoundException) {
-                filePathCallback = null
-                false
-            }
+        ): Boolean = startFileChooser(callback, params)
+    }
+
+    /**
+     * يعرض نافذة الدخول كطبقة View فوق محتوى النشاط (بدون Dialog) حتى تعمل
+     * لوحة المفاتيح. النافذة قابلة للتركيز وتطلب الـ IME صريحاً.
+     */
+    private fun showPopup(child: WebView) {
+        dismissPopup()
+
+        val host = FrameLayout(this)
+        host.setBackgroundColor(Color.WHITE)
+        host.isFocusable = true
+        host.isFocusableInTouchMode = true
+        host.addView(
+            child,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val root = findViewById<View>(android.R.id.content) as ViewGroup
+        root.addView(
+            host,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        popupHost = host
+        popupView = child
+
+        child.requestFocus()
+        child.post {
+            child.requestFocus()
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(child, InputMethodManager.SHOW_IMPLICIT)
         }
     }
 
@@ -189,11 +234,12 @@ class MainActivity : Activity() {
             CookieManager.getInstance().flush()
             if (url == null) return
             val host = Uri.parse(url).host ?: return
-            // اكتملت المصادقة وعاد التحويل إلى claude.ai/anthropic: انقلها للرئيسية
-            if (host.endsWith("claude.ai") || host.endsWith("anthropic.com")) {
-                dismissPopup()
-                webView.loadUrl(url)
-            }
+            if (!isClaudeHost(host)) return
+            // لا تُغلق نافذة الدخول أثناء صفحات المصادقة نفسها
+            if (isAuthUrl(url)) return
+            // اكتملت المصادقة ووصلنا إلى صفحة التطبيق: انقلها للرئيسية
+            dismissPopup()
+            webView.loadUrl(url)
         }
     }
 
@@ -206,14 +252,61 @@ class MainActivity : Activity() {
         return false
     }
 
+    private fun isClaudeHost(host: String): Boolean =
+        host == "claude.ai" || host.endsWith(".claude.ai") ||
+            host == "anthropic.com" || host.endsWith(".anthropic.com")
+
+    private fun isAuthUrl(url: String): Boolean {
+        val uri = Uri.parse(url)
+        val host = (uri.host ?: "").lowercase()
+        val path = (uri.path ?: "").lowercase()
+
+        if (host.contains("accounts.google.com")) return true
+        if (host.contains("appleid.apple.com")) return true
+        if (host.contains("login.microsoftonline.com")) return true
+        if (host.contains("auth0.com")) return true
+
+        val authSegments = listOf(
+            "login", "signin", "sign-in", "sign_in", "auth", "oauth",
+            "magic-link", "magic_link", "verify", "verification", "callback",
+            "sso", "password", "reset"
+        )
+        for (seg in authSegments) {
+            if (path == "/$seg" || path.startsWith("/$seg/") || path.contains("/$seg/")) return true
+        }
+        return false
+    }
+
     private fun dismissPopup() {
-        val dialog = popupDialog ?: return
-        popupDialog = null
+        val host = popupHost ?: return
+        popupHost = null
+        val child = popupView
         popupView = null
-        runCatching { dialog.dismiss() }
+        runCatching {
+            val parent = host.parent as? ViewGroup
+            parent?.removeView(host)
+        }
+        child?.let {
+            runCatching { it.loadUrl("about:blank") }
+        }
     }
 
     // ---------------------------------------------------------- مساعدات
+
+    private fun startFileChooser(
+        callback: ValueCallback<Array<Uri>>,
+        params: WebChromeClient.FileChooserParams
+    ): Boolean {
+        filePathCallback?.onReceiveValue(null)
+        filePathCallback = callback
+        return try {
+            startActivityForResult(params.createIntent(), REQ_FILE)
+            true
+        } catch (e: ActivityNotFoundException) {
+            filePathCallback = null
+            false
+        }
+    }
 
     private fun openExternally(uri: Uri) {
         runCatching {
@@ -230,7 +323,7 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in API 33, kept for minSdk 24")
     override fun onBackPressed() {
-        if (popupDialog != null) {
+        if (popupHost != null) {
             dismissPopup()
             webView.reload()
             return
